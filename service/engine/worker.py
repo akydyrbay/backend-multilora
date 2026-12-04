@@ -28,10 +28,29 @@ def build_model(model_factory: str, device: str):
     return model, prepare(model)
 
 
-def select(pending: dict, max_jobs: int) -> list[str]:
-    """Fast jobs first, then batch, each by arrival. Phase 2: one job per step (max_jobs=1)."""
+DEFAULT_POLICY = {"step_tokens": 4096, "step_tokens_fast": 2048, "max_jobs": 64}
+
+
+def select(pending: dict, states: dict, policy: dict) -> list[str]:
+    """The jobs of the next shared step. Every fast job is in it; batch jobs join in arrival order while the step's
+    tokens (sum of each job's current-step row lengths) stay within the budget: a smaller budget while a fast job is
+    in the step, so fast steps stay short. A batch job bigger than the budget runs when the step is otherwise empty."""
+    def tokens(p):
+        st = states.get(p["id"])
+        return sum(len(e.ids) for e in st.current_rows()) if st is not None else p["est_step_tokens"]
+
     order = sorted(pending.values(), key=lambda p: (p["tier"] != "fast", p["arrival"]))
-    return [p["id"] for p in order[:max_jobs]]
+    has_fast = order[0]["tier"] == "fast"
+    budget = policy["step_tokens_fast"] if has_fast else policy["step_tokens"]
+    chosen, used = [], 0
+    for p in order:
+        if len(chosen) >= policy["max_jobs"]:
+            break
+        t = tokens(p)
+        if p["tier"] == "fast" or not chosen or used + t <= budget:
+            chosen.append(p["id"])
+            used += t
+    return chosen
 
 
 def _warmup(eng, model, device: str) -> float:
@@ -60,12 +79,12 @@ def _warmup(eng, model, device: str) -> float:
 
 
 class Worker:
-    def __init__(self, idx: int, device: str, model_factory: str, micro_tokens: int, max_jobs: int, in_q, out_q):
+    def __init__(self, idx: int, device: str, model_factory: str, micro_tokens: int, policy: dict, in_q, out_q):
         import torch
 
         from .step import Engine
 
-        self.idx, self.device, self.max_jobs, self.in_q, self.out_q = idx, device, max_jobs, in_q, out_q
+        self.idx, self.device, self.policy, self.in_q, self.out_q = idx, device, {**DEFAULT_POLICY, **policy}, in_q, out_q
         self.cuda = device.startswith("cuda")
         if self.cuda:
             torch.cuda.set_device(torch.device(device))
@@ -80,14 +99,17 @@ class Worker:
         self.pending: dict[str, dict] = {}  # id -> payload
         self.states: dict = {}  # id -> JobState (only once a job has been picked)
         self.errors: dict[str, int] = {}
-        self.n_steps, self.busy_s, self.last_stats = 0, 0.0, 0.0
+        self.n_steps, self.busy_s, self.last_stats, self.last_step_jobs = 0, 0.0, 0.0, 0
 
     def log(self, text: str) -> None:
         self.out_q.put(("log", self.idx, text))
 
     def serve(self) -> None:
         self.out_q.put(("ready", self.idx, self.info))
+        parent = os.getppid()
         while True:
+            if os.getppid() != parent:  # the service is gone: free the GPU
+                os._exit(0)
             try:
                 self.iteration()
             except Exception:  # never let the worker die
@@ -105,7 +127,11 @@ class Worker:
             pass
         for m in msgs:
             if m[0] == "add":
-                self.pending[m[1]["id"]] = m[1]
+                p = m[1]
+                ex = p["examples"]
+                p["est_step_tokens"] = sum(len(e.ids) for e in ex) / max(len(ex), 1) * min(p["spec"]["batch_size"],
+                                                                                           len(ex))
+                self.pending[p["id"]] = p
 
     def report(self) -> None:
         import torch
@@ -113,6 +139,7 @@ class Worker:
         if time.time() - self.last_stats < 2.0:
             return
         s = {"pending": len(self.pending), "active": len(self.states), "steps": self.n_steps,
+             "last_step_jobs": self.last_step_jobs,
              "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens}
         if self.cuda:
             s["mem_gb"] = round(torch.cuda.memory_allocated() / 2**30, 2)
@@ -129,12 +156,13 @@ class Worker:
         self.report()
         if not self.pending:
             return
-        ids = select(self.pending, self.max_jobs)
+        ids = select(self.pending, self.states, self.policy)
         for jid in ids:
             if jid not in self.states:
                 p = self.pending[jid]
                 self.states[jid] = JobState(jid, TrainSpec(**p["spec"]), p["examples"], self.model, self.device)
         batch = [self.states[j] for j in ids]
+        self.last_step_jobs = len(batch)
         before = {s.job_id: s.done_steps for s in batch}
         t1 = time.time()
         try:
@@ -177,9 +205,9 @@ class Worker:
         self.out_q.put(("done", st.job_id, st.done_steps, st.last_loss, time.time()))
 
 
-def run(idx: int, device: str, model_factory: str, micro_tokens: int, max_jobs: int, in_q, out_q) -> None:
+def run(idx: int, device: str, model_factory: str, micro_tokens: int, policy: dict, in_q, out_q) -> None:
     try:
-        w = Worker(idx, device, model_factory, micro_tokens, max_jobs, in_q, out_q)
+        w = Worker(idx, device, model_factory, micro_tokens, policy, in_q, out_q)
     except Exception:
         out_q.put(("log", idx, "worker start failed: " + traceback.format_exc()[-3000:]))
         raise

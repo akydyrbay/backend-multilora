@@ -15,18 +15,19 @@ from .store import Job, Store
 
 class Backend:
     def __init__(self, store: Store, devices: list[str], model_factory: str = "hf", micro_tokens: int = 4096,
-                 max_jobs: int = 1, adapter_dir: str = "/tmp/soup-adapters") -> None:
+                 policy: dict | None = None, adapter_dir: str = "/tmp/soup-adapters") -> None:
         self.store, self.devices, self.adapter_dir = store, devices, adapter_dir
         os.makedirs(adapter_dir, exist_ok=True)
         ctx = mp.get_context("spawn")
         self.out_q = ctx.Queue()
         self.in_qs = [ctx.Queue() for _ in devices]
-        self.procs = [ctx.Process(target=worker.run, args=(i, d, model_factory, micro_tokens, max_jobs, self.in_qs[i],
+        self.procs = [ctx.Process(target=worker.run, args=(i, d, model_factory, micro_tokens, policy or {}, self.in_qs[i],
                                                            self.out_q), daemon=True, name=f"gpu-worker-{i}")
                       for i, d in enumerate(devices)]
         self.ready_info: dict[int, dict] = {}
         self.worker_stats: dict[int, dict] = {}
         self.load = [0.0] * len(devices)  # outstanding estimated seconds per device
+        self.fast = [0] * len(devices)  # outstanding fast jobs per device
         self.lock = threading.Lock()
         self.logs: list[str] = []
 
@@ -35,14 +36,21 @@ class Backend:
             p.start()
         threading.Thread(target=self._events, daemon=True, name="worker-events").start()
 
+    def stop(self) -> None:
+        for p in self.procs:
+            if p.is_alive():
+                p.kill()
+
     @property
     def ready(self) -> bool:
         return len(self.ready_info) == len(self.devices) and all(p.is_alive() for p in self.procs)
 
     def submit(self, job: Job, spec, examples: list) -> None:
-        with self.lock:
-            g = min(range(len(self.devices)), key=lambda i: self.load[i])
+        with self.lock:  # a fast job goes where the least fast work is; a batch job where the least work is
+            key = (lambda i: (self.fast[i], self.load[i])) if job.tier == "fast" else (lambda i: self.load[i])
+            g = min(range(len(self.devices)), key=key)
             self.load[g] += job.est_s
+            self.fast[g] += job.tier == "fast"
         job.gpu = g
         payload = {"id": job.id, "tier": job.tier, "arrival": job.arrival, "spec": asdict(spec), "examples": examples,
                    "tar_path": os.path.join(self.adapter_dir, f"{job.id}.tar")}
@@ -76,8 +84,9 @@ class Backend:
                 if kind == "done":
                     with self.lock:
                         self.load[job.gpu] = max(0.0, self.load[job.gpu] - job.est_s)
+                        self.fast[job.gpu] -= job.tier == "fast"
 
     def stats(self) -> dict:
         return {"devices": self.devices, "ready": self.ready_info, "workers": self.worker_stats,
-                "load_s": [round(x, 1) for x in self.load], "alive": [p.is_alive() for p in self.procs], "exitcodes": [p.exitcode for p in self.procs],
+                "load_s": [round(x, 1) for x in self.load], "fast_outstanding": self.fast, "alive": [p.is_alive() for p in self.procs], "exitcodes": [p.exitcode for p in self.procs],
                 "recent_logs": self.logs[-5:], "time": time.time()}
