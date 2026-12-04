@@ -32,14 +32,17 @@ DEFAULT_POLICY = {"step_tokens": 4096, "step_tokens_fast": 2048, "max_jobs": 64}
 
 
 def select(pending: dict, states: dict, policy: dict) -> list[str]:
-    """The jobs of the next shared step. Every fast job is in it; batch jobs join in arrival order while the step's
+    """The jobs of the next shared step. Every fast job is in it (earliest deadline first); batch jobs join in the
+    backend's priority order while the step's
     tokens (sum of each job's current-step row lengths) stay within the budget: a smaller budget while a fast job is
     in the step, so fast steps stay short. A batch job bigger than the budget runs when the step is otherwise empty."""
     def tokens(p):
         st = states.get(p["id"])
         return sum(len(e.ids) for e in st.current_rows()) if st is not None else p["est_step_tokens"]
 
-    order = sorted(pending.values(), key=lambda p: (p["tier"] != "fast", p["arrival"]))
+    order = sorted(pending.values(), key=lambda p: (p["tier"] != "fast",
+                                                    p.get("deadline", 0) if p["tier"] == "fast" else p.get("prio", 0),
+                                                    p["arrival"]))
     has_fast = order[0]["tier"] == "fast"
     budget = policy["step_tokens_fast"] if has_fast else policy["step_tokens"]
     chosen, used = [], 0
@@ -99,7 +102,7 @@ class Worker:
         self.pending: dict[str, dict] = {}  # id -> payload
         self.states: dict = {}  # id -> JobState (only once a job has been picked)
         self.errors: dict[str, int] = {}
-        self.n_steps, self.busy_s, self.last_stats, self.last_step_jobs = 0, 0.0, 0.0, 0
+        self.n_steps, self.busy_s, self.last_stats, self.last_step_jobs, self.tokens = 0, 0.0, 0.0, 0, 0
 
     def log(self, text: str) -> None:
         self.out_q.put(("log", self.idx, text))
@@ -139,7 +142,7 @@ class Worker:
         if time.time() - self.last_stats < 2.0:
             return
         s = {"pending": len(self.pending), "active": len(self.states), "steps": self.n_steps,
-             "last_step_jobs": self.last_step_jobs,
+             "last_step_jobs": self.last_step_jobs, "tokens": self.tokens,
              "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens}
         if self.cuda:
             s["mem_gb"] = round(torch.cuda.memory_allocated() / 2**30, 2)
@@ -164,6 +167,7 @@ class Worker:
         batch = [self.states[j] for j in ids]
         self.last_step_jobs = len(batch)
         before = {s.job_id: s.done_steps for s in batch}
+        step_tokens = sum(len(e.ids) for s in batch if not s.finished for e in s.current_rows())
         t1 = time.time()
         try:
             self.eng.step(batch)
@@ -181,6 +185,7 @@ class Worker:
                         s.done_steps = s.total_steps
         self.busy_s += time.time() - t1
         self.n_steps += 1
+        self.tokens += step_tokens
         for s in batch:
             if s.done_steps != before[s.job_id]:
                 self.out_q.put(("progress", s.job_id, s.done_steps, s.last_loss))

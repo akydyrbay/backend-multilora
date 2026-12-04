@@ -61,12 +61,14 @@ def create_app(store: Store, backend, tokpool, model_path: str) -> FastAPI:
             except Exception:  # pool trouble: tokenize here rather than lose the job
                 traceback.print_exc()
                 examples = _fallback_encode(req.examples, req.max_len)
-            tokens = sum(e.n_targets + len(e.ids) for e in examples) * req.epochs
-            job.est_s = cost.est_baseline_s(tokens, job.total_steps)
+            c = cost.job_cost([len(e.ids) for e in examples], req.batch_size, req.epochs, req.max_len)
+            with store.lock:
+                job.est_s = c.est_baseline_s
+                job.deadline = job.arrival + cost.deadline_after_s(job.tier, c.est_baseline_s)
             with lock:
                 state["tokenize_s"] += time.time() - t0
                 state["dispatched"] += 1
-            backend.submit(job, spec, examples)
+            backend.submit(job, spec, examples, c)
             job.extra["dispatched_at"] = time.time()
         except Exception:
             traceback.print_exc()
@@ -85,9 +87,9 @@ def create_app(store: Store, backend, tokpool, model_path: str) -> FastAPI:
             return _bad(str(e))
         n = len(req.examples)
         total_steps = math.ceil(n / req.batch_size) * req.epochs
-        chars = sum(len(str(e.get("instruction", ""))) + len(str(e.get("input") or "")) + len(str(e.get("output", "")))
-                    for e in req.examples)
-        est = cost.est_baseline_s(min(chars // 3 + 20 * n, req.max_len * n) * req.epochs, total_steps)
+        approx = [min(req.max_len, 20 + (len(str(e.get("instruction", ""))) + len(str(e.get("input") or "")) +
+                                         len(str(e.get("output", "")))) // 4) for e in req.examples]
+        est = cost.job_cost(approx, req.batch_size, req.epochs, req.max_len).est_baseline_s
         job = store.new_job(req.tier, total_steps, cost.deadline_after_s(req.tier, est), est)
         spec = TrainSpec(req.r, req.alpha, req.targets, req.lr, req.epochs, req.batch_size, req.max_len, req.seed)
         t0 = time.time()
