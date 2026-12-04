@@ -1,7 +1,8 @@
 """Shared steps: a job trained beside others == the same job trained alone (CPU fp32, tiny Qwen3).
 
 Covers jobs with different ranks, targets, batch sizes, lengths and step counts, jobs at different step indices,
-a garbage neighbour, and an fp16-style overflow in one job (only that job is redone).
+a garbage neighbour, an fp16-style overflow in one job (only that job is redone), and a job with no answer tokens.
+The multi-job tests run through both LoRA paths: the batched gather-bmm and the per-job loop.
 """
 
 import random
@@ -9,6 +10,7 @@ import random
 import pytest
 import torch
 
+from service.engine import lora as lora_mod
 from service.engine.data import encode
 from service.engine.model import prepare
 from service.engine.step import Engine, JobState, TrainSpec
@@ -50,6 +52,12 @@ def setup(tok):
     return model, eng, enc
 
 
+@pytest.fixture(params=["gather", "loop"])
+def lora_path(request, monkeypatch):
+    monkeypatch.setattr(lora_mod, "GATHER_BYTES", 2**62 if request.param == "gather" else -1)
+    return request.param
+
+
 def new_job(setup, k, rows=None):
     model, _, enc = setup
     return JobState(k, SPECS[k], rows if rows is not None else enc[k], model, "cpu")
@@ -69,7 +77,7 @@ def assert_same(a: JobState, b: JobState, tol=TOL):
     assert abs(a.last_loss - b.last_loss) < 1e-5
 
 
-def test_shared_equals_alone(setup):
+def test_shared_equals_alone(setup, lora_path):
     alone = {k: train_alone(setup, k) for k in SPECS}
     shared = {k: new_job(setup, k) for k in SPECS}
     eng = setup[1]
@@ -79,7 +87,7 @@ def test_shared_equals_alone(setup):
         assert_same(shared[k], alone[k])
 
 
-def test_jobs_at_different_step_indices(setup):
+def test_jobs_at_different_step_indices(setup, lora_path):
     alone = {k: train_alone(setup, k) for k in ("A", "B")}
     a, b = new_job(setup, "A"), new_job(setup, "B")
     eng = setup[1]
@@ -91,7 +99,7 @@ def test_jobs_at_different_step_indices(setup):
     assert_same(b, alone["B"])
 
 
-def test_garbage_neighbour_does_not_change_job(setup, tok):
+def test_garbage_neighbour_does_not_change_job(setup, tok, lora_path):
     rng = random.Random(5)
     model, eng, enc = setup
     garbage = []
@@ -106,7 +114,7 @@ def test_garbage_neighbour_does_not_change_job(setup, tok):
     assert_same(p1, p2, tol=1e-6)
 
 
-def test_overflow_in_one_job_redoes_only_that_job(setup):
+def test_overflow_in_one_job_redoes_only_that_job(setup, lora_path):
     alone = train_alone(setup, "A")
     p, q = new_job(setup, "A"), new_job(setup, "B")
     q.loss_scale = 1e38  # Q's scaled gradients overflow: Q is recomputed at lower scales, P is applied once
@@ -129,3 +137,41 @@ def test_overflow_in_one_job_redoes_only_that_job(setup):
     while not p.finished:
         eng.step([j for j in (p, q) if not j.finished])
     assert_same(p, alone)
+
+
+def test_step_without_answer_tokens_is_applied(setup, lora_path):
+    """Rows whose answers were cut away (no answer tokens): every step is still applied (zero gradients, so only
+    AdamW's weight decay moves the weights), never an error, and alone == shared."""
+    _, eng, enc = setup
+    empty = [type(e)(e.ids, [-100] * len(e.labels), 0) for e in enc["B"]]
+    z_alone = new_job(setup, "B", rows=empty)
+    before = [p.detach().clone() for p in z_alone.params]
+    while not z_alone.finished:
+        eng.step([z_alone])
+    assert z_alone.done_steps == z_alone.total_steps and z_alone.last_loss == 0.0
+    assert max(float((p - q).abs().max()) for p, q in zip(z_alone.params, before)) > 0  # decay applied
+    z, a = new_job(setup, "B", rows=empty), new_job(setup, "A")
+    while not (z.finished and a.finished):
+        eng.step([j for j in (z, a) if not j.finished])
+    assert_same(z, z_alone)
+    assert_same(a, train_alone(setup, "A"))
+
+
+def test_offload_and_restore_between_steps_changes_nothing(setup, lora_path):
+    """A paused job moved out (real copies of weights and AdamW state) and back between steps trains exactly as one
+    that stayed in place; a shared neighbour is unaffected. Engine.step brings a moved job back by itself."""
+    alone_a, alone_b = train_alone(setup, "A"), train_alone(setup, "B")
+    eng = setup[1]
+    a, b = new_job(setup, "A"), new_job(setup, "B")
+    n = 0
+    while not (a.finished and b.finished):
+        eng.step([j for j in (a, b) if not j.finished])
+        n += 1
+        if not a.finished:
+            ids = [id(p) for p in a.params]
+            a.move("cpu", copy=True)  # new storage for every tensor, same Parameter objects
+            assert [id(p) for p in a.params] == ids and all(p.grad is None for p in a.params)
+            if n % 2:
+                a.device = torch.device("meta")  # pretend it is elsewhere: the next step must move it back
+    assert_same(a, alone_a)
+    assert_same(b, alone_b)

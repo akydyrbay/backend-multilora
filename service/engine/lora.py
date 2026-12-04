@@ -19,16 +19,28 @@ ATTN = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP = ("gate_proj", "up_proj", "down_proj")
 ALL_TARGETS = ATTN + MLP
 
+# The batched (gather-bmm) path copies every row's A/B and keeps the copies for backward: rows x r_max x (in + out)
+# elements per module. Above this many bytes per module a per-job loop is used instead (no copies, no rank padding).
+GATHER_BYTES = int(float(os.environ.get("SOUP_LORA_GATHER_MB", "6")) * 2**20)
+
 
 def module_key(layer: int, proj: str) -> str:
     return f"layers.{layer}.{'self_attn' if proj in ATTN else 'mlp'}.{proj}"
 
 
 class RouteContext:
-    """Shared by all wrappers of one model: which rows of the current micro-batch use which adapter."""
+    """Shared by all wrappers of one model: which rows of the current micro-batch use which adapter.
+    row_job[b] = index into segments of row b's job (set with the segments, used by the batched path)."""
 
     def __init__(self) -> None:
         self.segments: list[tuple[int, int, "JobLoRA"]] = []
+        self.row_job: torch.Tensor | None = None
+
+    def set(self, segments, row_job) -> None:
+        self.segments, self.row_job = segments, row_job
+
+    def clear(self) -> None:
+        self.segments, self.row_job = [], None
 
 
 class RoutedLoRALinear(nn.Module):
@@ -41,7 +53,27 @@ class RoutedLoRALinear(nn.Module):
         segs = self.ctx.segments
         if not segs:
             return y
-        parts, touched = [], False
+        if len(segs) == 1:
+            ab = segs[0][2].weights.get(self.key)
+            if ab is None:
+                return y
+            a, b = ab
+            # Out of place (no CopySlices). Masters stay fp32; the matmuls run in the activation dtype.
+            return y + (x @ a.to(x.dtype).t()) @ (b.to(x.dtype).t() * segs[0][2].scaling)
+        present = [ad.weights[self.key] for _, _, ad in segs if self.key in ad.weights]
+        if not present:
+            return y
+        rmax = max(a.shape[0] for a, _ in present)
+        gather = x.shape[0] * rmax * (self.base.in_features + self.base.out_features) * x.element_size()
+        if gather > GATHER_BYTES:
+            return self._looped(x, y, segs)
+        return y + self._batched_delta(x, segs, rmax)
+
+    def _looped(self, x: torch.Tensor, y: torch.Tensor, segs) -> torch.Tensor:
+        """One small matmul pair per job segment, out of place (no CopySlices)."""
+        if segs[0][0] != 0 or segs[-1][1] != y.shape[0]:
+            raise RuntimeError("route segments must cover every row of the micro-batch")
+        parts = []
         for s, e, ad in segs:
             ab = ad.weights.get(self.key)
             if ab is None:
@@ -49,14 +81,31 @@ class RoutedLoRALinear(nn.Module):
                 continue
             a, b = ab
             xs = x[s:e]
-            # Out of place (no CopySlices). Masters stay fp32; the matmuls run in the activation dtype.
             parts.append(y[s:e] + (xs @ a.to(xs.dtype).t()) @ (b.to(xs.dtype).t() * ad.scaling))
-            touched = True
-        if not touched:
-            return y
-        if segs[0][0] != 0 or segs[-1][1] != y.shape[0]:
-            raise RuntimeError("route segments must cover every row of the micro-batch")
-        return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
+        return torch.cat(parts, 0)
+
+    def _batched_delta(self, x: torch.Tensor, segs, rmax: int) -> torch.Tensor:
+        """Several jobs in one micro-batch: stack their A/B (ranks zero-padded, scaling folded into B) and apply them
+        with one gather-bmm, in which row b only ever uses its own job's weights."""
+        a_list, b_list = [], []
+        for _, _, ad in segs:
+            ab = ad.weights.get(self.key)
+            if ab is None:  # this job does not train this module: a zero delta
+                a_list.append(x.new_zeros(rmax, self.base.in_features))
+                b_list.append(x.new_zeros(self.base.out_features, rmax))
+                continue
+            a, b = ab
+            pad = rmax - a.shape[0]
+            a, b = a.to(x.dtype), b.to(x.dtype) * ad.scaling
+            if pad:
+                a = torch.nn.functional.pad(a, (0, 0, 0, pad))
+                b = torch.nn.functional.pad(b, (0, pad))
+            a_list.append(a)
+            b_list.append(b)
+        rj = self.ctx.row_job
+        a_rows = torch.stack(a_list)[rj]  # [rows, r, in]
+        b_rows = torch.stack(b_list)[rj]  # [rows, out, r]
+        return torch.bmm(torch.bmm(x, a_rows.transpose(1, 2)), b_rows.transpose(1, 2))
 
 
 def inject(model: nn.Module, ctx: RouteContext) -> int:

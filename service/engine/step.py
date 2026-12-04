@@ -16,9 +16,9 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 from .data import IGNORE, Encoded
+from .linear_ce import linear_ce
 from .lora import JobLoRA
 
 INIT_SCALE = 2.0**16  # as torch.amp.GradScaler, which the baseline (HF Trainer, fp16 AMP) uses
@@ -52,6 +52,7 @@ def step_plan(n: int, batch_size: int, epochs: int, seed: int) -> list[list[int]
 class JobState:
     def __init__(self, job_id: str, spec: TrainSpec, examples: list[Encoded], model, device) -> None:
         self.job_id, self.spec, self.examples = job_id, spec, examples
+        self.device = torch.device(device)
         self.lora = JobLoRA(model, spec.r, spec.alpha, spec.targets, spec.seed, device)
         self.params = self.lora.parameters()
         self.opt = torch.optim.AdamW(self.params, lr=spec.lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01,
@@ -69,12 +70,40 @@ class JobState:
     def current_rows(self) -> list[Encoded]:
         return [self.examples[i] for i in self.plan[self.done_steps]]
 
-    def apply_step(self, step_loss: float) -> bool:
-        """Unscale, check, clip and apply this job's accumulated gradients. False = overflow, redo the step."""
+    def nbytes(self) -> int:
+        """Device memory this job holds between steps: fp32 weights + AdamW exp_avg and exp_avg_sq."""
+        return sum(p.numel() for p in self.params) * 4 * 3
+
+    def move(self, device, copy: bool = False) -> None:
+        """Move this paused job's weights, gradients and AdamW state to `device` (offload to CPU RAM / bring back).
+        Tensor identity is kept (p.data is reassigned), so the optimizer and the routed LoRA see the moved tensors and
+        training resumes exactly. `copy` forces real copies even on the same device (tests)."""
+        dev = torch.device(device)
+        for p in self.params:
+            p.data = p.data.to(dev, copy=copy)
+            if p.grad is not None:
+                p.grad = p.grad.to(dev, copy=copy)
+            st = self.opt.state.get(p)
+            for k, v in (st or {}).items():
+                if torch.is_tensor(v) and v.dim() > 0:  # exp_avg, exp_avg_sq; the scalar step count stays on CPU
+                    st[k] = v.to(dev, copy=copy)
+        self.device = dev
+
+    def unscaled_norm(self) -> torch.Tensor:
+        """Unscale this job's accumulated gradients in place; return their global L2 norm (a device tensor).
+        A step with no answer tokens gets no backward: its gradients are zero (as in a shared micro-batch), so the
+        step is still applied (AdamW still decays), alone or shared alike."""
+        for p in self.params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
         grads = [p.grad for p in self.params]
         torch._foreach_mul_(grads, 1.0 / self.loss_scale)
-        norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
-        if not bool(torch.isfinite(norm)):
+        return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
+
+    def apply_step(self, norm: torch.Tensor, finite: bool, step_loss: float) -> bool:
+        """Clip and apply this job's step. False = overflow (the step is recomputed at half the scale, never skipped)."""
+        grads = [p.grad for p in self.params]
+        if not finite:
             self.loss_scale /= 2.0
             self.good_steps = 0
             self.redos += 1
@@ -84,6 +113,8 @@ class JobState:
             norm = torch.zeros((), device=norm.device)
         torch._foreach_mul_(grads, torch.clamp(1.0 / (norm + 1e-6), max=1.0))  # == clip_grad_norm_(max_norm=1.0)
         self.opt.step()
+        for p in self.params:  # a paused job keeps no gradients (the next step starts from None anyway)
+            p.grad = None
         self.done_steps += 1
         self.redos = 0
         self.last_loss = step_loss
@@ -97,7 +128,7 @@ class JobState:
 class Engine:
     """One frozen base on one device; trains any set of jobs, one optimizer step each per call to step()."""
 
-    def __init__(self, model, ctx, device, micro_tokens: int = 4096, ce_chunk: int = 2048, pad_id: int = 0) -> None:
+    def __init__(self, model, ctx, device, micro_tokens: int = 4096, ce_chunk: int = 1024, pad_id: int = 0) -> None:
         self.model, self.ctx, self.device = model, ctx, torch.device(device)
         self.micro_tokens, self.ce_chunk, self.pad_id = micro_tokens, ce_chunk, pad_id
         self.dtype = next(model.parameters()).dtype
@@ -106,12 +137,17 @@ class Engine:
 
     def step(self, jobs: list[JobState]) -> None:
         pending = [j for j in jobs if not j.finished]
+        for j in pending:
+            if j.device != self.device:  # offloaded while paused: bring it back
+                j.move(self.device)
         while pending:
             for j in pending:
                 for p in j.params:
                     p.grad = None
             ce = self._forward_backward(pending)
-            pending = [j for j in pending if not j.apply_step(ce[j.job_id])]
+            norms = [j.unscaled_norm() for j in pending]
+            finite = torch.isfinite(torch.stack(norms)).tolist()  # one device sync for all jobs
+            pending = [j for j, n, f in zip(pending, norms, finite) if not j.apply_step(n, f, ce[j.job_id])]
 
     @torch.no_grad()
     def eval_loss(self, lora: JobLoRA, examples: list[Encoded]) -> float:
@@ -119,11 +155,11 @@ class Engine:
         tot, cnt = 0.0, 0
         for e in examples:
             ids = torch.tensor([e.ids], device=self.device)
-            self.ctx.segments = [(0, 1, lora)]
+            self.ctx.set([(0, 1, lora)], None)
             try:
                 hidden = self.model.model(input_ids=ids).last_hidden_state
             finally:
-                self.ctx.segments = []
+                self.ctx.clear()
             t = torch.tensor(e.labels[1:], device=self.device)
             m = t != IGNORE
             if m.any():
@@ -156,7 +192,8 @@ class Engine:
         ce_sum = torch.zeros(len(jobs), dtype=torch.float32, device=self.device)
         for mb in self._micro_batches(rows):
             ce_sum += self._micro_step(mb, jobs, weight)
-        return {j.job_id: float(ce_sum[k]) / max(ntok[k], 1) for k, j in enumerate(jobs)}
+        sums = ce_sum.tolist()
+        return {j.job_id: sums[k] / max(ntok[k], 1) for k, j in enumerate(jobs)}
 
     def _micro_step(self, mb, jobs: list[JobState], weight: list[float]) -> torch.Tensor:
         dev, B = self.device, len(mb)
@@ -173,36 +210,31 @@ class Engine:
             if b + 1 == B or mb[b + 1][0] != k:
                 segs.append((start, b + 1, jobs[k].lora))
                 start = b + 1
+        seg_of_row = []
+        for i, (s0, e0, _) in enumerate(segs):
+            seg_of_row += [i] * (e0 - s0)
         row_job = torch.tensor([k for k, _ in mb], device=dev)
         row_w = torch.tensor([weight[k] for k, _ in mb], dtype=torch.float32, device=dev)
         ids, att, lab = ids.to(dev, non_blocking=True), att.to(dev, non_blocking=True), lab.to(dev, non_blocking=True)
 
-        self.ctx.segments = segs
+        self.ctx.set(segs, torch.tensor(seg_of_row, device=dev))
         try:
             hidden = self.model.model(input_ids=ids, attention_mask=att).last_hidden_state
         finally:
-            self.ctx.segments = []
+            self.ctx.clear()
         tgt = lab[:, 1:]
         mask = tgt != IGNORE
         h = hidden[:, :-1][mask]  # answer positions only: never a [B, L, vocab] tensor
+        ce_sum = torch.zeros(len(jobs), dtype=torch.float32, device=dev)
+        if h.shape[0] == 0:
+            return ce_sum
         t = tgt[mask]
         tok_job = row_job[:, None].expand_as(tgt)[mask]
         tok_w = row_w[:, None].expand_as(tgt)[mask]
-
-        lm_head = self.model.lm_head
-        loss = hidden.new_zeros((), dtype=torch.float32)
-        ce_sum = torch.zeros(len(jobs), dtype=torch.float32, device=dev)
-        for c in range(0, h.shape[0], self.ce_chunk):
-            ce = checkpoint(_token_ce, lm_head, h[c:c + self.ce_chunk], t[c:c + self.ce_chunk], use_reentrant=False)
-            loss = loss + (ce * tok_w[c:c + self.ce_chunk]).sum()
-            ce_sum.index_add_(0, tok_job[c:c + self.ce_chunk], ce.detach())
-        if h.shape[0]:
-            loss.backward()
+        loss, ce = linear_ce(h, self.model.lm_head.weight, t, tok_w, self.ce_chunk)
+        ce_sum.index_add_(0, tok_job, ce)
+        loss.backward()
         return ce_sum
-
-
-def _token_ce(lm_head, h: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-    return F.cross_entropy(lm_head(h).float(), t, reduction="none")
 
 
 def total_steps(n: int, batch_size: int, epochs: int) -> int:

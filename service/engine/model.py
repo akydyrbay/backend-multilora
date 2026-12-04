@@ -16,7 +16,16 @@ def model_path() -> str:
     return os.environ.get("SOUP_MODEL_PATH", BASE_MODEL)
 
 
+def _no_gqa_sdpa() -> None:
+    """On CUDA, HF passes enable_gqa=True to SDPA when there is no attention mask (e.g. a one-row micro-batch). On a
+    T4 (sm75) that runs the fp32 math kernel; repeating the KV heads instead keeps the fp16 memory-efficient kernel."""
+    from transformers.integrations import sdpa_attention
+
+    sdpa_attention.use_gqa_in_sdpa = lambda *args, **kwargs: False
+
+
 def prepare(model: nn.Module) -> RouteContext:
+    _no_gqa_sdpa()
     model.requires_grad_(False)
     model.eval()  # dropout off everywhere; LoRA dropout is 0
     model.config.use_cache = False

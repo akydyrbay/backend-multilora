@@ -14,6 +14,11 @@ import time
 import traceback
 
 MAX_JOB_ERRORS = 3
+# Paused jobs' weights + AdamW state (an r 64 all-linear job holds ~0.5 GB) move to CPU RAM when allocated GPU memory
+# between steps passes a limit: device total - the warm-up step's activation peak - this margin. SOUP_OFFLOAD_GB sets
+# the limit directly. They come back when picked again.
+OFFLOAD_MARGIN_GB = 1.0
+REGROW_STEPS = 100  # clean steps after an OOM before micro_tokens is doubled back towards its configured value
 
 
 def build_model(model_factory: str, device: str):
@@ -57,19 +62,34 @@ def select(pending: dict, states: dict, policy: dict) -> list[str]:
 
 
 def _warmup(eng, model, device: str) -> float:
-    """One synthetic job with the largest shapes (r 64, all targets, max-length rows) so kernels and allocator are hot."""
+    """One synthetic job with the largest shapes (r 64, all targets, a full micro-batch of max-length rows) so kernels
+    and allocator are hot and the peak memory is known before readiness. On OOM, micro_tokens is halved and retried."""
+    import torch
+
+    t0 = time.time()
+    while True:
+        try:
+            _warmup_step(eng, model, device)
+            return time.time() - t0
+        except torch.OutOfMemoryError:
+            if eng.micro_tokens <= 256:
+                raise
+            torch.cuda.empty_cache()
+            eng.micro_tokens //= 2
+
+
+def _warmup_step(eng, model, device: str) -> None:
     import random
 
     from .data import Encoded
     from .lora import ALL_TARGETS
     from .step import JobState, TrainSpec
 
-    t0 = time.time()
     rng = random.Random(0)
     vocab = model.config.vocab_size
     L = min(1024, eng.micro_tokens)
     rows = []
-    for n in (L, L // 2, 64):
+    for n in [L] * max(1, eng.micro_tokens // L) + [64]:
         ids = [rng.randrange(1000, min(vocab, 150000)) for _ in range(n)]
         labels = [-100] * (n // 2) + ids[n // 2:]
         rows.append(Encoded(ids, labels, sum(1 for x in labels[1:] if x != -100)))
@@ -78,7 +98,6 @@ def _warmup(eng, model, device: str) -> float:
     st = JobState("warmup", spec, rows, model, device)
     eng.step([st])
     del st
-    return time.time() - t0
 
 
 class Worker:
@@ -95,14 +114,24 @@ class Worker:
         self.model, ctx = build_model(model_factory, device)
         self.eng = Engine(self.model, ctx, device, micro_tokens=micro_tokens,
                           pad_id=getattr(self.model.config, "pad_token_id", None) or 0)
+        self.base_micro_tokens = micro_tokens
         warm_s = _warmup(self.eng, self.model, device)
         self.info = {"device": device, "load_s": round(time.time() - t0 - warm_s, 1), "warmup_s": round(warm_s, 1)}
         if self.cuda:
             self.info["mem_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            self.info["micro_tokens"] = self.eng.micro_tokens
+            act_gb = (torch.cuda.max_memory_allocated() - torch.cuda.memory_allocated()) / 2**30
+            total_gb = torch.cuda.get_device_properties(torch.device(device)).total_memory / 2**30
+            self.offload_gb = float(os.environ.get("SOUP_OFFLOAD_GB", 0) or max(1.0, total_gb - act_gb -
+                                                                                 OFFLOAD_MARGIN_GB))
+            self.info["offload_gb"] = round(self.offload_gb, 2)
+            torch.cuda.empty_cache()
         self.pending: dict[str, dict] = {}  # id -> payload
         self.states: dict = {}  # id -> JobState (only once a job has been picked)
         self.errors: dict[str, int] = {}
         self.n_steps, self.busy_s, self.last_stats, self.last_step_jobs, self.tokens = 0, 0.0, 0.0, 0, 0
+        self.last_used: dict[str, int] = {}  # id -> step number it last trained in (offload order: oldest first)
+        self.clean_steps, self.n_ooms, self.n_offloads = 0, 0, 0
 
     def log(self, text: str) -> None:
         self.out_q.put(("log", self.idx, text))
@@ -143,9 +172,12 @@ class Worker:
             return
         s = {"pending": len(self.pending), "active": len(self.states), "steps": self.n_steps,
              "last_step_jobs": self.last_step_jobs, "tokens": self.tokens,
-             "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens}
+             "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens, "ooms": self.n_ooms,
+             "offloads": self.n_offloads,
+             "offloaded": sum(1 for st in self.states.values() if st.device.type == "cpu") if self.cuda else 0}
         if self.cuda:
             s["mem_gb"] = round(torch.cuda.memory_allocated() / 2**30, 2)
+            s["reserved_gb"] = round(torch.cuda.memory_reserved() / 2**30, 2)
             s["peak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
         self.out_q.put(("stats", self.idx, s))
         self.last_stats = time.time()
@@ -160,6 +192,8 @@ class Worker:
         if not self.pending:
             return
         ids = select(self.pending, self.states, self.policy)
+        if self.cuda:
+            self.offload(set(ids), self.offload_gb)
         for jid in ids:
             if jid not in self.states:
                 p = self.pending[jid]
@@ -171,10 +205,13 @@ class Worker:
         t1 = time.time()
         try:
             self.eng.step(batch)
-        except torch.OutOfMemoryError:
+        except torch.OutOfMemoryError:  # nothing was skipped: the step is recomputed next iteration
+            self.n_ooms += 1
+            self.clean_steps = 0
+            self.offload(set(ids), 0.0)  # every paused job to CPU first
             torch.cuda.empty_cache()
             self.eng.micro_tokens = max(128, self.eng.micro_tokens // 2)
-            self.log(f"OOM: micro_tokens -> {self.eng.micro_tokens}")
+            self.log(f"OOM: paused jobs offloaded, micro_tokens -> {self.eng.micro_tokens}")
         except Exception:
             self.log(traceback.format_exc()[-2000:])
             for s in batch:
@@ -183,14 +220,37 @@ class Worker:
                     if self.errors[s.job_id] >= MAX_JOB_ERRORS:  # never fail a job: deliver what it has
                         self.log(f"job {s.job_id}: giving up after errors, delivering as is")
                         s.done_steps = s.total_steps
+        else:
+            self.clean_steps += 1
+            if self.eng.micro_tokens < self.base_micro_tokens and self.clean_steps >= REGROW_STEPS:
+                self.eng.micro_tokens = min(self.base_micro_tokens, self.eng.micro_tokens * 2)
+                self.clean_steps = 0
+                self.log(f"micro_tokens back up to {self.eng.micro_tokens}")
         self.busy_s += time.time() - t1
         self.n_steps += 1
+        for jid in ids:
+            self.last_used[jid] = self.n_steps
         self.tokens += step_tokens
         for s in batch:
             if s.done_steps != before[s.job_id]:
                 self.out_q.put(("progress", s.job_id, s.done_steps, s.last_loss))
             if s.finished:
                 self.finish(s)
+
+    def offload(self, keep: set, limit_gb: float) -> None:
+        """While allocated GPU memory is above limit_gb, move paused jobs (not in `keep`), least recently trained
+        first, to CPU RAM. Engine.step brings a job back when it is picked again."""
+        import torch
+
+        limit = limit_gb * 2**30
+        if torch.cuda.memory_allocated() <= limit:
+            return
+        paused = [st for jid, st in self.states.items() if jid not in keep and st.device.type != "cpu"]
+        for st in sorted(paused, key=lambda st: self.last_used.get(st.job_id, 0)):
+            st.move("cpu")
+            self.n_offloads += 1
+            if torch.cuda.memory_allocated() <= limit:
+                break
 
     def finish(self, st) -> None:
         from .export import adapter_tar
@@ -207,6 +267,7 @@ class Worker:
             return
         self.pending.pop(st.job_id)
         self.states.pop(st.job_id, None)
+        self.last_used.pop(st.job_id, None)
         self.out_q.put(("done", st.job_id, st.done_steps, st.last_loss, time.time()))
 
 
