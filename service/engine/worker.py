@@ -33,32 +33,111 @@ def build_model(model_factory: str, device: str):
     return model, prepare(model)
 
 
-DEFAULT_POLICY = {"step_tokens": 4096, "step_tokens_fast": 2048, "max_jobs": 64}
+DEFAULT_POLICY = {"step_tokens": 4096, "step_tokens_fast": 2048, "max_jobs": 64,
+                  "fast_budgets": (4096, 6144),  # larger fast-step budgets, used while every fast job has slack
+                  "fast_slack": 0.7}  # a fast job's remaining steps must fit in this share of its time left
 
 
-def select(pending: dict, states: dict, policy: dict) -> list[str]:
-    """The jobs of the next shared step. Every fast job is in it (earliest deadline first); batch jobs join in the
-    backend's priority order while the step's
-    tokens (sum of each job's current-step row lengths) stay within the budget: a smaller budget while a fast job is
-    in the step, so fast steps stay short. A batch job bigger than the budget runs when the step is otherwise empty."""
-    def tokens(p):
+def _rows_tokens(rows) -> int:
+    return sum(len(e.ids) for e in rows)
+
+
+def fast_budget(fast: list[dict], states: dict, policy: dict, now: float | None, step_s) -> int:
+    """Token budget of a step with fast jobs: the largest of policy["fast_budgets"] at which every fast job, if all its
+    remaining steps were that big, still finishes within fast_slack of its time left; else step_tokens_fast."""
+    base = policy["step_tokens_fast"]
+    if now is None or step_s is None:
+        return base
+    for b in sorted(policy.get("fast_budgets", ()), reverse=True):
+        if b <= base:
+            break
+        ok = True
+        for p in fast:
+            st = states.get(p["id"])
+            left = (st.total_steps - st.done_steps) if st is not None else p.get("total_steps", 1)
+            if left * step_s(b) > policy.get("fast_slack", 0.7) * (p.get("deadline", now) - now):
+                ok = False
+                break
+        if ok:
+            return b
+    return base
+
+
+def select(pending: dict, states: dict, policy: dict, now: float | None = None,
+           step_s=None) -> tuple[list[str], dict[str, int]]:
+    """The jobs of the next shared step, and for split jobs how many of their step's remaining rows to process.
+
+    Every fast job is in it (earliest deadline first). Then batch jobs (a split step in progress first, then the
+    backend's priority order) join while the step's tokens (each job's remaining current-step rows) stay within the
+    budget. A batch job that does not fit whole takes the leading rows of its step that do fit (a split step,
+    applied when all its rows are done), so big batch jobs keep moving beside fast jobs and steps stay full. The budget
+    is smaller while a fast job is in the step (fast_budget). A batch job bigger than the budget runs whole when the
+    step is otherwise empty."""
+    def rows(p):
         st = states.get(p["id"])
-        return sum(len(e.ids) for e in st.current_rows()) if st is not None else p["est_step_tokens"]
+        return st.remaining_rows() if st is not None else None
 
-    order = sorted(pending.values(), key=lambda p: (p["tier"] != "fast",
-                                                    p.get("deadline", 0) if p["tier"] == "fast" else p.get("prio", 0),
-                                                    p["arrival"]))
-    has_fast = order[0]["tier"] == "fast"
-    budget = policy["step_tokens_fast"] if has_fast else policy["step_tokens"]
-    chosen, used = [], 0
+    def key(p):
+        st = states.get(p["id"])
+        if p["tier"] == "fast":
+            return (0, 0, p.get("deadline", 0), p["arrival"])
+        return (1, 0 if st is not None and st.in_progress else 1, p.get("prio", 0), p["arrival"])
+
+    order = sorted(pending.values(), key=key)
+    fast = [p for p in order if p["tier"] == "fast"]
+    budget = fast_budget(fast, states, policy, now, step_s) if fast else policy["step_tokens"]
+    chosen, limits, used = [], {}, 0
     for p in order:
         if len(chosen) >= policy["max_jobs"]:
             break
-        t = tokens(p)
+        r = rows(p)
+        t = _rows_tokens(r) if r is not None else p["est_step_tokens"]
         if p["tier"] == "fast" or not chosen or used + t <= budget:
             chosen.append(p["id"])
             used += t
-    return chosen
+            continue
+        if r is None:
+            continue
+        n, acc = 0, 0
+        for e in r:  # the leading rows that still fit
+            if used + acc + len(e.ids) > budget:
+                break
+            acc += len(e.ids)
+            n += 1
+        if n:
+            chosen.append(p["id"])
+            limits[p["id"]] = n
+            used += acc
+    return chosen, limits
+
+
+class StepTimer:
+    """Step wall time as a function of its tokens, a + b * tokens, least squares over the measured steps."""
+
+    def __init__(self, a: float = 0.25, b: float = 1 / 1500) -> None:
+        self.a0, self.b0 = a, b
+        self.n = self.sx = self.sy = self.sxx = self.sxy = 0.0
+
+    def add(self, tokens: int, seconds: float) -> None:
+        self.n += 1
+        self.sx += tokens
+        self.sy += seconds
+        self.sxx += tokens * tokens
+        self.sxy += tokens * seconds
+
+    def coef(self) -> tuple[float, float]:
+        den = self.n * self.sxx - self.sx * self.sx
+        if self.n < 20 or den <= 0:
+            return self.a0, self.b0
+        b = (self.n * self.sxy - self.sx * self.sy) / den
+        a = (self.sy - b * self.sx) / self.n
+        if b <= 0:
+            return self.a0, self.b0
+        return min(max(a, 0.0), 2.0), b
+
+    def __call__(self, tokens: int) -> float:
+        a, b = self.coef()
+        return a + b * tokens
 
 
 def _warmup(eng, model, device: str) -> float:
@@ -132,6 +211,8 @@ class Worker:
         self.n_steps, self.busy_s, self.last_stats, self.last_step_jobs, self.tokens = 0, 0.0, 0.0, 0, 0
         self.last_used: dict[str, int] = {}  # id -> step number it last trained in (offload order: oldest first)
         self.clean_steps, self.n_ooms, self.n_offloads = 0, 0, 0
+        self.timer = StepTimer()
+        self.n_split = 0  # split-step chunks processed
 
     def log(self, text: str) -> None:
         self.out_q.put(("log", self.idx, text))
@@ -173,7 +254,8 @@ class Worker:
         s = {"pending": len(self.pending), "active": len(self.states), "steps": self.n_steps,
              "last_step_jobs": self.last_step_jobs, "tokens": self.tokens,
              "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens, "ooms": self.n_ooms,
-             "offloads": self.n_offloads,
+             "offloads": self.n_offloads, "split_chunks": self.n_split,
+             "step_s_coef": [round(x, 5) for x in self.timer.coef()],
              "offloaded": sum(1 for st in self.states.values() if st.device.type == "cpu") if self.cuda else 0}
         if self.cuda:
             s["mem_gb"] = round(torch.cuda.memory_allocated() / 2**30, 2)
@@ -191,20 +273,20 @@ class Worker:
         self.report()
         if not self.pending:
             return
-        ids = select(self.pending, self.states, self.policy)
+        for jid, p in self.pending.items():  # rows are needed to split a step; the state is small until trained
+            if jid not in self.states:
+                self.states[jid] = JobState(jid, TrainSpec(**p["spec"]), p["examples"], self.model, self.device)
+        ids, limits = select(self.pending, self.states, self.policy, time.time(), self.timer)
         if self.cuda:
             self.offload(set(ids), self.offload_gb)
-        for jid in ids:
-            if jid not in self.states:
-                p = self.pending[jid]
-                self.states[jid] = JobState(jid, TrainSpec(**p["spec"]), p["examples"], self.model, self.device)
         batch = [self.states[j] for j in ids]
         self.last_step_jobs = len(batch)
         before = {s.job_id: s.done_steps for s in batch}
-        step_tokens = sum(len(e.ids) for s in batch if not s.finished for e in s.current_rows())
+        step_tokens = sum(_rows_tokens(s.remaining_rows()[:limits.get(s.job_id)]) for s in batch if not s.finished)
+        self.n_split += len(limits)
         t1 = time.time()
         try:
-            self.eng.step(batch)
+            self.eng.step(batch, limits)
         except torch.OutOfMemoryError:  # nothing was skipped: the step is recomputed next iteration
             self.n_ooms += 1
             self.clean_steps = 0
@@ -219,8 +301,10 @@ class Worker:
                     self.errors[s.job_id] = self.errors.get(s.job_id, 0) + 1
                     if self.errors[s.job_id] >= MAX_JOB_ERRORS:  # never fail a job: deliver what it has
                         self.log(f"job {s.job_id}: giving up after errors, delivering as is")
+                        s.restart_step()
                         s.done_steps = s.total_steps
         else:
+            self.timer.add(step_tokens, time.time() - t1)
             self.clean_steps += 1
             if self.eng.micro_tokens < self.base_micro_tokens and self.clean_steps >= REGROW_STEPS:
                 self.eng.micro_tokens = min(self.base_micro_tokens, self.eng.micro_tokens * 2)

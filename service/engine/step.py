@@ -6,6 +6,11 @@ Rules (brief §1.4), all per job:
 - step loss = sum of CE over the step's answer tokens / number of those tokens (micro-batches weighted accordingly);
 - AdamW(betas (0.9, 0.999), eps 1e-8, weight decay 0.01), constant lr, grad-norm clipping at 1.0;
 - fp16: a dynamic loss scale of its own; on overflow the step is recomputed at half the scale, never skipped.
+
+Split steps: a job's step may be processed in row chunks over several Engine.step calls (the worker fills the room
+left in a shared step with part of a big batch job's rows). Gradients accumulate across the chunks exactly as across
+micro-batches, every row is weighted by the full step's answer-token count, and the optimizer step is applied once,
+when the last row is done. On overflow, or on an error mid-step, the whole step starts again from its first row.
 """
 
 from __future__ import annotations
@@ -62,13 +67,35 @@ class JobState:
         self.done_steps = 0
         self.loss_scale, self.good_steps, self.redos = INIT_SCALE, 0, 0
         self.last_loss: float | None = None
+        self.chunk_pos, self.chunk_ce = 0, 0.0  # split step: rows of the current step done so far, their CE sum
+        self._ntok: tuple[int, int] = (-1, 0)  # (step index, answer tokens of that whole step)
 
     @property
     def finished(self) -> bool:
         return self.done_steps >= self.total_steps
 
+    @property
+    def in_progress(self) -> bool:
+        """Part of the current step's rows are done (their gradients are accumulated in p.grad)."""
+        return self.chunk_pos > 0
+
     def current_rows(self) -> list[Encoded]:
         return [self.examples[i] for i in self.plan[self.done_steps]]
+
+    def remaining_rows(self) -> list[Encoded]:
+        return self.current_rows()[self.chunk_pos:]
+
+    def step_ntok(self) -> int:
+        """Answer tokens of the whole current step: the loss normaliser, also for each chunk of a split step."""
+        if self._ntok[0] != self.done_steps:
+            self._ntok = (self.done_steps, sum(e.n_targets for e in self.current_rows()))
+        return self._ntok[1]
+
+    def restart_step(self) -> None:
+        """Drop a partly processed step: it is recomputed from its first row (nothing is skipped)."""
+        self.chunk_pos, self.chunk_ce = 0, 0.0
+        for p in self.params:
+            p.grad = None
 
     def nbytes(self) -> int:
         """Device memory this job holds between steps: fp32 weights + AdamW exp_avg and exp_avg_sq."""
@@ -135,19 +162,51 @@ class Engine:
 
     # ---------------------------------------------------------------- public
 
-    def step(self, jobs: list[JobState]) -> None:
+    def step(self, jobs: list[JobState], limits: dict[str, int] | None = None) -> None:
+        """One optimizer step for every job, or for a job in `limits` only its next `limits[id]` rows (a split step,
+        applied when its last row is done). A job whose whole step ran in this call and overflowed is recomputed
+        here; a split job that overflows starts its step again in a later call."""
+        limits = limits or {}
         pending = [j for j in jobs if not j.finished]
         for j in pending:
             if j.device != self.device:  # offloaded while paused: bring it back
                 j.move(self.device)
+        split = {j.job_id for j in pending
+                 if j.in_progress or limits.get(j.job_id, len(j.remaining_rows())) < len(j.remaining_rows())}
+        first = True
         while pending:
+            parts = []
             for j in pending:
-                for p in j.params:
-                    p.grad = None
-            ce = self._forward_backward(pending)
-            norms = [j.unscaled_norm() for j in pending]
+                if not j.in_progress:
+                    for p in j.params:
+                        p.grad = None
+                lim = limits.get(j.job_id) if first else None
+                rows = j.remaining_rows()
+                parts.append(rows if lim is None else rows[:max(1, lim)])
+            first = False
+            try:
+                sums = self._forward_backward(pending, parts)
+            except BaseException:  # half-accumulated gradients must never be reused: those steps start again
+                for j in pending:
+                    j.restart_step()
+                raise
+            complete = []
+            for j, rows, ce in zip(pending, parts, sums):
+                j.chunk_pos += len(rows)
+                j.chunk_ce += ce
+                if j.chunk_pos >= len(j.current_rows()):
+                    complete.append(j)
+            if not complete:
+                break
+            norms = [j.unscaled_norm() for j in complete]
             finite = torch.isfinite(torch.stack(norms)).tolist()  # one device sync for all jobs
-            pending = [j for j, n, f in zip(pending, norms, finite) if not j.apply_step(n, f, ce[j.job_id])]
+            pending = []
+            for j, n, f in zip(complete, norms, finite):
+                loss = j.chunk_ce / max(j.step_ntok(), 1)
+                applied = j.apply_step(n, f, loss)
+                j.restart_step()
+                if not applied and j.job_id not in split:
+                    pending.append(j)
 
     @torch.no_grad()
     def eval_loss(self, lora: JobLoRA, examples: list[Encoded]) -> float:
@@ -182,18 +241,17 @@ class Engine:
             mbs.append(cur)
         return [sorted(mb, key=lambda r: r[0]) for mb in mbs]  # rows contiguous per job
 
-    def _forward_backward(self, jobs: list[JobState]) -> dict[str, float]:
-        rows, ntok = [], []
-        for k, j in enumerate(jobs):
-            step_rows = j.current_rows()
-            ntok.append(sum(e.n_targets for e in step_rows))
-            rows += [(k, e) for e in step_rows]
-        weight = [j.loss_scale / max(n, 1) for j, n in zip(jobs, ntok)]
+    def _forward_backward(self, jobs: list[JobState], parts: list[list[Encoded]] | None = None) -> list[float]:
+        """Accumulate (scaled) gradients for each job's rows in `parts` (default: its remaining rows); every row is
+        weighted by loss_scale / answer tokens of the job's whole step. Returns each job's CE sum over those rows."""
+        if parts is None:
+            parts = [j.remaining_rows() for j in jobs]
+        rows = [(k, e) for k, part in enumerate(parts) for e in part]
+        weight = [j.loss_scale / max(j.step_ntok(), 1) for j in jobs]
         ce_sum = torch.zeros(len(jobs), dtype=torch.float32, device=self.device)
         for mb in self._micro_batches(rows):
             ce_sum += self._micro_step(mb, jobs, weight)
-        sums = ce_sum.tolist()
-        return {j.job_id: sums[k] / max(ntok[k], 1) for k, j in enumerate(jobs)}
+        return ce_sum.tolist()
 
     def _micro_step(self, mb, jobs: list[JobState], weight: list[float]) -> torch.Tensor:
         dev, B = self.device, len(mb)
