@@ -19,4 +19,4 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest
 ```
 
-GPU runs and the harness (`run_stand.sh`) run on Kaggle; see `tools/kaggle_smoke.py`.
+GPU runs and the harness (`run_stand.sh`) run on Kaggle; see `tools/kaggle_dev.py` (a notebook cell that clones the repo and runs a dev tool).
