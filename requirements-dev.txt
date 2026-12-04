@@ -1,0 +1,5 @@
+# Local CPU development (tests). Install torch from the CPU index first:
+#   uv pip install --index-url https://download.pytorch.org/whl/cpu torch
+-r requirements.txt
+pytest
+httpx

@@ -1,0 +1,9 @@
+# Exact pins. torch is NOT listed: run.sh keeps the Kaggle image's CUDA build and pins it as a constraint.
+soup-cli[train]==0.78.0
+transformers==5.20.2
+peft==0.21.2
+accelerate==1.15.0
+safetensors==0.8.0
+tokenizers==0.23.3
+fastapi==0.165.0
+uvicorn==0.55.0

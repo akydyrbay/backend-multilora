@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+# never commit weights, adapters, harness kit or run outputs
+*.safetensors
+*.bin
+*.tar
+stand/
+stand-out/
+quick/
+runs/
+.env
