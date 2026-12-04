@@ -37,7 +37,10 @@ def _bad(msg: str) -> JSONResponse:
 
 
 def create_app(store: Store, backend, tokpool, model_path: str) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # FastAPI's native OpenTelemetry turns itself on when the environment has a global provider (Kaggle does), and
+    # then crashes every request on an incompatible opentelemetry install. We never use it: keep it off.
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,
+                  telemetry={"tracing": False, "metrics": False, "logs": False})
     state = {"tok_ready": False, "fallback_tok": None, "posted": 0, "dispatched": 0, "dispatch_errors": 0,
              "tokenize_s": 0.0}
     lock = threading.Lock()
