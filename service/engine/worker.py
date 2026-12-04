@@ -1,0 +1,186 @@
+"""One training process per device. Receives jobs, picks the jobs of each shared step, trains, exports adapters.
+
+Messages in:  ("add", payload)           payload: {id, tier, arrival, spec: dict, examples: [Encoded], tar_path}
+Messages out: ("ready", idx, info) | ("progress", id, done_steps, loss) | ("done", id, done_steps, loss, done_at)
+              | ("stats", idx, dict) | ("log", idx, text)
+"""
+
+from __future__ import annotations
+
+import importlib
+import os
+import queue
+import time
+import traceback
+
+MAX_JOB_ERRORS = 3
+
+
+def build_model(model_factory: str, device: str):
+    import torch
+
+    from .model import load_base, prepare
+
+    if model_factory == "hf":
+        return load_base(device)
+    mod, fn = model_factory.split(":")
+    model = getattr(importlib.import_module(mod), fn)().to(torch.device(device))
+    return model, prepare(model)
+
+
+def select(pending: dict, max_jobs: int) -> list[str]:
+    """Fast jobs first, then batch, each by arrival. Phase 2: one job per step (max_jobs=1)."""
+    order = sorted(pending.values(), key=lambda p: (p["tier"] != "fast", p["arrival"]))
+    return [p["id"] for p in order[:max_jobs]]
+
+
+def _warmup(eng, model, device: str) -> float:
+    """One synthetic job with the largest shapes (r 64, all targets, max-length rows) so kernels and allocator are hot."""
+    import random
+
+    from .data import Encoded
+    from .lora import ALL_TARGETS
+    from .step import JobState, TrainSpec
+
+    t0 = time.time()
+    rng = random.Random(0)
+    vocab = model.config.vocab_size
+    L = min(1024, eng.micro_tokens)
+    rows = []
+    for n in (L, L // 2, 64):
+        ids = [rng.randrange(1000, min(vocab, 150000)) for _ in range(n)]
+        labels = [-100] * (n // 2) + ids[n // 2:]
+        rows.append(Encoded(ids, labels, sum(1 for x in labels[1:] if x != -100)))
+    spec = TrainSpec(r=64, alpha=128, targets=list(ALL_TARGETS), lr=1e-4, epochs=1, batch_size=len(rows), max_len=L,
+                     seed=0)
+    st = JobState("warmup", spec, rows, model, device)
+    eng.step([st])
+    del st
+    return time.time() - t0
+
+
+class Worker:
+    def __init__(self, idx: int, device: str, model_factory: str, micro_tokens: int, max_jobs: int, in_q, out_q):
+        import torch
+
+        from .step import Engine
+
+        self.idx, self.device, self.max_jobs, self.in_q, self.out_q = idx, device, max_jobs, in_q, out_q
+        self.cuda = device.startswith("cuda")
+        if self.cuda:
+            torch.cuda.set_device(torch.device(device))
+        t0 = time.time()
+        self.model, ctx = build_model(model_factory, device)
+        self.eng = Engine(self.model, ctx, device, micro_tokens=micro_tokens,
+                          pad_id=getattr(self.model.config, "pad_token_id", None) or 0)
+        warm_s = _warmup(self.eng, self.model, device)
+        self.info = {"device": device, "load_s": round(time.time() - t0 - warm_s, 1), "warmup_s": round(warm_s, 1)}
+        if self.cuda:
+            self.info["mem_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+        self.pending: dict[str, dict] = {}  # id -> payload
+        self.states: dict = {}  # id -> JobState (only once a job has been picked)
+        self.errors: dict[str, int] = {}
+        self.n_steps, self.busy_s, self.last_stats = 0, 0.0, 0.0
+
+    def log(self, text: str) -> None:
+        self.out_q.put(("log", self.idx, text))
+
+    def serve(self) -> None:
+        self.out_q.put(("ready", self.idx, self.info))
+        while True:
+            try:
+                self.iteration()
+            except Exception:  # never let the worker die
+                self.log("worker loop error: " + traceback.format_exc()[-2000:])
+                time.sleep(0.5)
+
+    def receive(self) -> None:
+        msgs = []
+        try:
+            if not self.pending:
+                msgs.append(self.in_q.get(timeout=1.0))
+            while True:
+                msgs.append(self.in_q.get_nowait())
+        except queue.Empty:
+            pass
+        for m in msgs:
+            if m[0] == "add":
+                self.pending[m[1]["id"]] = m[1]
+
+    def report(self) -> None:
+        import torch
+
+        if time.time() - self.last_stats < 2.0:
+            return
+        s = {"pending": len(self.pending), "active": len(self.states), "steps": self.n_steps,
+             "busy_s": round(self.busy_s, 1), "micro_tokens": self.eng.micro_tokens}
+        if self.cuda:
+            s["mem_gb"] = round(torch.cuda.memory_allocated() / 2**30, 2)
+            s["peak_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+        self.out_q.put(("stats", self.idx, s))
+        self.last_stats = time.time()
+
+    def iteration(self) -> None:
+        import torch
+
+        from .step import JobState, TrainSpec
+
+        self.receive()
+        self.report()
+        if not self.pending:
+            return
+        ids = select(self.pending, self.max_jobs)
+        for jid in ids:
+            if jid not in self.states:
+                p = self.pending[jid]
+                self.states[jid] = JobState(jid, TrainSpec(**p["spec"]), p["examples"], self.model, self.device)
+        batch = [self.states[j] for j in ids]
+        before = {s.job_id: s.done_steps for s in batch}
+        t1 = time.time()
+        try:
+            self.eng.step(batch)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            self.eng.micro_tokens = max(128, self.eng.micro_tokens // 2)
+            self.log(f"OOM: micro_tokens -> {self.eng.micro_tokens}")
+        except Exception:
+            self.log(traceback.format_exc()[-2000:])
+            for s in batch:
+                if s.done_steps == before[s.job_id]:
+                    self.errors[s.job_id] = self.errors.get(s.job_id, 0) + 1
+                    if self.errors[s.job_id] >= MAX_JOB_ERRORS:  # never fail a job: deliver what it has
+                        self.log(f"job {s.job_id}: giving up after errors, delivering as is")
+                        s.done_steps = s.total_steps
+        self.busy_s += time.time() - t1
+        self.n_steps += 1
+        for s in batch:
+            if s.done_steps != before[s.job_id]:
+                self.out_q.put(("progress", s.job_id, s.done_steps, s.last_loss))
+            if s.finished:
+                self.finish(s)
+
+    def finish(self, st) -> None:
+        from .export import adapter_tar
+        from .model import BASE_MODEL
+
+        p = self.pending[st.job_id]
+        tmp = p["tar_path"] + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(adapter_tar(st.lora, BASE_MODEL))
+            os.replace(tmp, p["tar_path"])  # the tar exists before the job is reported done
+        except Exception:  # keep the job; the next iteration retries the export
+            self.log("export failed: " + traceback.format_exc()[-1500:])
+            return
+        self.pending.pop(st.job_id)
+        self.states.pop(st.job_id, None)
+        self.out_q.put(("done", st.job_id, st.done_steps, st.last_loss, time.time()))
+
+
+def run(idx: int, device: str, model_factory: str, micro_tokens: int, max_jobs: int, in_q, out_q) -> None:
+    try:
+        w = Worker(idx, device, model_factory, micro_tokens, max_jobs, in_q, out_q)
+    except Exception:
+        out_q.put(("log", idx, "worker start failed: " + traceback.format_exc()[-3000:]))
+        raise
+    w.serve()

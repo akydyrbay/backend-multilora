@@ -4,6 +4,7 @@ import io
 import json
 import tarfile
 
+import pytest
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model, set_peft_model_state_dict
@@ -68,11 +69,12 @@ def test_training_matches_peft_reference(tok, rows, tiny_factory):
     assert worst < 1e-5, worst
 
 
-def test_export_loads_with_peft(tok, rows, tiny_factory, tmp_path):
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 2e-5), (torch.float16, 1e-3)])
+def test_export_loads_with_peft(tok, rows, tiny_factory, tmp_path, dtype, tol):
     eng, job = ours(tok, rows, tiny_factory)
     while not job.finished:
         eng.step([job])
-    data = adapter_tar(job.lora, "Qwen/Qwen3-0.6B")
+    data = adapter_tar(job.lora, "Qwen/Qwen3-0.6B", dtype)
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         members = {m.name: m for m in tf.getmembers()}
         assert set(members) == set(ADAPTER_FILES) and all(m.isreg() for m in members.values())
@@ -86,7 +88,7 @@ def test_export_loads_with_peft(tok, rows, tiny_factory, tmp_path):
     with torch.no_grad():
         theirs = float(peft_loss(pm, encs, tok.pad_token_id))
     mine = eng.eval_loss(job.lora, encs)
-    assert abs(theirs - mine) < 2e-5, (theirs, mine)
+    assert abs(theirs - mine) < tol, (theirs, mine)
     base_only = tiny_factory(0)
     with torch.no_grad():
         assert abs(float(peft_loss(base_only, encs, tok.pad_token_id)) - theirs) > 1e-4  # the adapter does something

@@ -9,7 +9,7 @@ import subprocess
 
 REPO = "https://github.com/akydyrbay/backend-multilora.git"
 REF = "main"
-TOOL = "tools/check_single_job.py --kit /kaggle/working/stand"
+TOOL = "tools/quick_check.py --kit /kaggle/working/stand"  # or: tools/check_single_job.py --kit /kaggle/working/stand
 W, SOL = "/kaggle/working", "/kaggle/working/solution"
 
 

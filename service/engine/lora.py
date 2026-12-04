@@ -96,11 +96,11 @@ class JobLoRA:
 
     # ---------------------------------------------------------------- export (PEFT format)
 
-    def state_dict_peft(self) -> dict[str, torch.Tensor]:
+    def state_dict_peft(self, dtype: torch.dtype = torch.float32) -> dict[str, torch.Tensor]:
         sd = {}
         for key, (a, b) in self.weights.items():
-            sd[f"base_model.model.model.{key}.lora_A.weight"] = a.detach().float().cpu().contiguous()
-            sd[f"base_model.model.model.{key}.lora_B.weight"] = b.detach().float().cpu().contiguous()
+            sd[f"base_model.model.model.{key}.lora_A.weight"] = a.detach().to("cpu", dtype).contiguous()
+            sd[f"base_model.model.model.{key}.lora_B.weight"] = b.detach().to("cpu", dtype).contiguous()
         return sd
 
     def config_json(self, base_model: str) -> bytes:
@@ -115,7 +115,9 @@ class JobLoRA:
         json.loads(raw)
         return raw
 
-    def safetensors_bytes(self) -> bytes:
+    def safetensors_bytes(self, dtype: torch.dtype = torch.float16) -> bytes:
+        """fp16 by default: half the tar size (the harness downloads adapters inside its polling loop);
+        PEFT upcasts adapter weights on load. Training keeps fp32 masters."""
         from safetensors.torch import save
 
-        return save(self.state_dict_peft(), metadata={"format": "pt"})
+        return save(self.state_dict_peft(dtype), metadata={"format": "pt"})

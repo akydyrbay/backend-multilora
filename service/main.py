@@ -1,51 +1,55 @@
-"""Service entrypoint.
+"""Service entrypoint: start the per-device workers and the tokenizer pool, serve the API on 127.0.0.1:8000.
+GET /v1/stats returns 503 until every worker has loaded the model and warmed up.
 
-Phase 0: a stub that proves the environment (deps, model cache, GPUs) and answers GET /v1/stats.
-/v1/stats returns 503 until startup checks finish, then 200. Later phases add the job API and GPU workers.
+Environment (all optional): SOUP_DEVICES (e.g. "cuda:0,cuda:1"; default every GPU, else "cpu"),
+SOUP_MODEL_FACTORY ("hf" or "module:function" for tests), SOUP_MICRO_TOKENS, SOUP_MAX_JOBS, SOUP_TOKENIZER_WORKERS,
+SOUP_ADAPTER_DIR, SOUP_PORT.
 """
 
 from __future__ import annotations
 
 import os
 import threading
-import time
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
 
-HOST = "127.0.0.1"
-PORT = int(os.environ.get("SOUP_PORT", "8000"))
-
-app = FastAPI()
-_state: dict = {"ready": False, "started_at": time.time()}
+from .api import create_app
+from .engine.model import model_path
+from .scheduler import Backend
+from .store import Store
+from .tokenize import TokenizerPool
 
 
-def _startup_checks() -> None:
+def default_devices() -> list[str]:
     import torch
-    from transformers import AutoTokenizer
 
-    model_path = os.environ.get("SOUP_MODEL_PATH", "Qwen/Qwen3-0.6B")
-    tok = AutoTokenizer.from_pretrained(model_path)  # must work offline
-    _state.update(
-        cuda_devices=torch.cuda.device_count(),
-        gpus=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
-        vocab_size=tok.vocab_size,
-        ready_after_s=round(time.time() - _state["started_at"], 1),
-        ready=True,
-    )
+    n = torch.cuda.device_count()
+    return [f"cuda:{i}" for i in range(n)] if n else ["cpu"]
 
 
-@app.get("/v1/stats")
-def stats() -> JSONResponse:
-    if not _state["ready"]:
-        return JSONResponse({"ready": False}, status_code=503)
-    return JSONResponse(_state)
+def build():
+    env = os.environ.get
+    devices = [d for d in env("SOUP_DEVICES", "").split(",") if d] or default_devices()
+    store = Store()
+    backend = Backend(store, devices, model_factory=env("SOUP_MODEL_FACTORY", "hf"),
+                      micro_tokens=int(env("SOUP_MICRO_TOKENS", "4096")), max_jobs=int(env("SOUP_MAX_JOBS", "1")),
+                      adapter_dir=env("SOUP_ADAPTER_DIR", "/tmp/soup-adapters"))
+    tokpool = TokenizerPool(model_path(), workers=int(env("SOUP_TOKENIZER_WORKERS", "2")))
+    app = create_app(store, backend, tokpool, model_path())
+    return app, backend, tokpool
 
 
 def main() -> None:
-    threading.Thread(target=_startup_checks, daemon=True).start()
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+    app, backend, tokpool = build()
+    backend.start()
+
+    def warm_tokenizers():
+        tokpool.warm()
+        app.state.service["tok_ready"] = True
+
+    threading.Thread(target=warm_tokenizers, daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("SOUP_PORT", "8000")), log_level="warning",
+                access_log=False)
 
 
 if __name__ == "__main__":
