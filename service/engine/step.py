@@ -26,6 +26,7 @@ from .data import IGNORE, Encoded
 from .linear_ce import linear_ce
 from .lora import JobLoRA
 
+MB_OVERHEAD_TOKENS = 128  # fixed cost of one micro-batch (kernel launches, Python), in padded-token equivalents
 INIT_SCALE = 2.0**16  # as torch.amp.GradScaler, which the baseline (HF Trainer, fp16 AMP) uses
 GROWTH_INTERVAL = 2000
 MAX_REDOS = 40
@@ -155,9 +156,11 @@ class JobState:
 class Engine:
     """One frozen base on one device; trains any set of jobs, one optimizer step each per call to step()."""
 
-    def __init__(self, model, ctx, device, micro_tokens: int = 4096, ce_chunk: int = 1024, pad_id: int = 0) -> None:
+    def __init__(self, model, ctx, device, micro_tokens: int = 4096, ce_chunk: int = 1024, pad_id: int = 0,
+                 mb_overhead: int = MB_OVERHEAD_TOKENS) -> None:
         self.model, self.ctx, self.device = model, ctx, torch.device(device)
         self.micro_tokens, self.ce_chunk, self.pad_id = micro_tokens, ce_chunk, pad_id
+        self.mb_overhead = mb_overhead
         self.dtype = next(model.parameters()).dtype
 
     # ---------------------------------------------------------------- public
@@ -229,16 +232,33 @@ class Engine:
     # ---------------------------------------------------------------- internals
 
     def _micro_batches(self, rows: list[tuple[int, Encoded]]) -> list[list[tuple[int, Encoded]]]:
-        """Greedy by length (longest first): rows x padded length <= micro_tokens; a single longer row goes alone."""
-        rows = sorted(rows, key=lambda r: -len(r[1].ids))
-        mbs, cur = [], []
-        for r in rows:
-            if cur and (len(cur) + 1) * len(cur[0][1].ids) > self.micro_tokens:
-                mbs.append(cur)
-                cur = []
-            cur.append(r)
-        if cur:
-            mbs.append(cur)
+        """Split the step's rows into micro-batches, each padded to its longest row, with rows x longest row <=
+        micro_tokens (a single longer row goes alone), minimising padded tokens + mb_overhead per micro-batch.
+
+        Short rows are never padded to a long row's length just because there was room (greedy filling did that: ~40 %
+        padding on mixed-length steps). Rows are sorted by length, so an optimal split is a set of runs of that order:
+        dynamic programming over the sorted rows. Only the grouping changes; every row's gradient is the same."""
+        if not rows:
+            return []
+        rows = sorted(rows, key=lambda r: -len(r[1].ids))  # stable: equal lengths keep their order
+        lens = [len(e.ids) for _, e in rows]
+        n, cap, over = len(rows), self.micro_tokens, self.mb_overhead
+        best = [0.0] + [math.inf] * n  # best[j]: cost of rows[:j]
+        cut = [0] * (n + 1)  # rows[cut[j]:j] is the last micro-batch of that best split
+        for j in range(1, n + 1):
+            for i in range(j - 1, -1, -1):  # the run rows[i:j] is padded to lens[i], its longest row
+                size = j - i
+                padded = size * lens[i]
+                if size > 1 and padded > cap:
+                    break  # a longer run only gets bigger: size grows and lens[i] does not shrink
+                cost = best[i] + padded + over
+                if cost < best[j]:
+                    best[j], cut[j] = cost, i
+        mbs, j = [], n
+        while j > 0:
+            mbs.append(rows[cut[j]:j])
+            j = cut[j]
+        mbs.reverse()
         return [sorted(mb, key=lambda r: r[0]) for mb in mbs]  # rows contiguous per job
 
     def _forward_backward(self, jobs: list[JobState], parts: list[list[Encoded]] | None = None) -> list[float]:

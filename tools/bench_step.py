@@ -73,36 +73,44 @@ def main():
     cuda = args.device.startswith("cuda")
     sync = torch.cuda.synchronize if cuda else (lambda: None)
     peak = (lambda: torch.cuda.max_memory_allocated() / 2**30) if cuda else (lambda: 0.0)
-    print(f"| case | gather MB | s/step | tokens/step | tok/s | peak GB |\n|---|---|---|---|---|---|", flush=True)
+    print(f"| case | gather MB | s/step | tokens/step | padding % | tok/s | peak GB |\n|---|---|---|---|---|---|---|",
+          flush=True)
     limits = [float(x) for x in args.gather_mb.split(",") if x] or [lora_mod.GATHER_BYTES / 2**20]
     cases = [(n, c) for n, c in CASES.items() if not args.only or args.only in n]
     for (name, spec_rows), mb in [(case, mb) for case in cases for mb in limits]:
         lora_mod.GATHER_BYTES = int(mb * 2**20)
-        jobs = make_jobs(model, args.device, spec_rows)
-        for _ in range(2):  # warm-up
-            eng.step(jobs)
-        if cuda:
-            torch.cuda.reset_peak_memory_stats()
-        sync()
-        t0 = time.time()
-        tokens = 0
-        for _ in range(args.steps):
-            tokens += sum(len(e.ids) for j in jobs for e in j.current_rows())
-            eng.step(jobs)
-        sync()
-        dt = (time.time() - t0) / args.steps
-        print(f"| {name} | {mb:g} | {dt:.3f} | {tokens // args.steps} | {tokens / args.steps / dt:.0f} | "
-              f"{peak():.2f} |", flush=True)
-        if args.profile:
-            from torch.profiler import ProfilerActivity, profile
-
-            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        jobs = None
+        try:
+            jobs = make_jobs(model, args.device, spec_rows)
+            for _ in range(2):  # warm-up
                 eng.step(jobs)
-                sync()
-            print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=12), flush=True)
-        del jobs
-        if cuda:
-            torch.cuda.empty_cache()
+            if cuda:
+                torch.cuda.reset_peak_memory_stats()
+            sync()
+            t0 = time.time()
+            tokens = padded = 0
+            for _ in range(args.steps):
+                rows = [(k, e) for k, j in enumerate(jobs) for e in j.remaining_rows()]
+                tokens += sum(len(e.ids) for _, e in rows)
+                padded += sum(len(m) * max(len(e.ids) for _, e in m) for m in eng._micro_batches(rows))
+                eng.step(jobs)
+            sync()
+            dt = (time.time() - t0) / args.steps
+            print(f"| {name} | {mb:g} | {dt:.3f} | {tokens // args.steps} | {100 * (padded - tokens) / padded:.0f} | "
+                  f"{tokens / args.steps / dt:.0f} | {peak():.2f} |", flush=True)
+            if args.profile:
+                from torch.profiler import ProfilerActivity, profile
+
+                with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+                    eng.step(jobs)
+                    sync()
+                print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=12), flush=True)
+        except torch.OutOfMemoryError:  # report it and go on with the next case
+            print(f"| {name} | {mb:g} | OOM | | | | |", flush=True)
+        finally:
+            del jobs
+            if cuda:
+                torch.cuda.empty_cache()
 
 if __name__ == "__main__":
     main()
