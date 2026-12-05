@@ -26,7 +26,9 @@ from .data import IGNORE, Encoded
 from .linear_ce import linear_ce
 from .lora import JobLoRA
 
-MB_OVERHEAD_TOKENS = 128  # fixed cost of one micro-batch (kernel launches, Python), in padded-token equivalents
+MB_OVERHEAD_TOKENS = 512  # fixed cost of one micro-batch in padded-token equivalents (kernel launches, Python, and the
+# batched LoRA stacking every job's A/B per module). 128 split steps of varied short rows (tiny) into many micro-batches:
+# harness 222ca7d per-step overhead 0.12-0.20 s, tiny 2.08 -> 1.78.
 INIT_SCALE = 2.0**16  # as torch.amp.GradScaler, which the baseline (HF Trainer, fp16 AMP) uses
 GROWTH_INTERVAL = 2000
 MAX_REDOS = 40
