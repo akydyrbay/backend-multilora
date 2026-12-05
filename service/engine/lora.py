@@ -21,7 +21,10 @@ ALL_TARGETS = ATTN + MLP
 
 # The batched (gather-bmm) path copies every row's A/B and keeps the copies for backward: rows x r_max x (in + out)
 # elements per module. Above this many bytes per module a per-job loop is used instead (no copies, no rank padding).
-GATHER_BYTES = int(float(os.environ.get("SOUP_LORA_GATHER_MB", "6")) * 2**20)
+# 32 MiB: on a T4 the gather beats the loop whenever several jobs share a micro-batch (tiny 16 jobs r4/r64: 1.90 s vs
+# 3.36 s per step; 31 rows x r 64 is ~16 MiB per module, peak 12.8 GB) and ties on long rows; the cap only stops
+# extreme cases (hundreds of very short rows at r 64).
+GATHER_BYTES = int(float(os.environ.get("SOUP_LORA_GATHER_MB", "32")) * 2**20)
 
 
 def module_key(layer: int, proj: str) -> str:

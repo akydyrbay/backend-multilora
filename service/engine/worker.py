@@ -16,8 +16,9 @@ import traceback
 MAX_JOB_ERRORS = 3
 # Paused jobs' weights + AdamW state (an r 64 all-linear job holds ~0.5 GB) move to CPU RAM when allocated GPU memory
 # between steps passes a limit: device total - the warm-up step's activation peak - this margin. SOUP_OFFLOAD_GB sets
-# the limit directly. They come back when picked again.
-OFFLOAD_MARGIN_GB = 1.0
+# the limit directly. They come back when picked again. The margin also covers the batched LoRA's per-row copies, which
+# the single-job warm-up does not use (up to ~1 GB more in a step of many short r 64 rows).
+OFFLOAD_MARGIN_GB = 2.0
 REGROW_STEPS = 100  # clean steps after an OOM before micro_tokens is doubled back towards its configured value
 
 
